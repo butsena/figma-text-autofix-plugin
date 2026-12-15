@@ -88,7 +88,8 @@ describe("manual QA collector #59", () => {
             getLastRow: () => rows.length + 1 };
         },
       }) },
-      LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
+      LockService: { getScriptLock: () => ({ tryLock() { return true; }, releaseLock() {} }) },
+      Logger: { log() {} },
       ContentService: { MimeType: { JSON: "json" }, createTextOutput: (text: string) => ({
         text, setMimeType() { return this; },
       }) },

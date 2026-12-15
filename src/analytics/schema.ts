@@ -170,9 +170,19 @@ export type AnalyticsEnvelope<E extends AnalyticsEventName = AnalyticsEventName>
   plugin_version: string;
   /** Absent only for compatible legacy envelopes. */
   traffic_mode?: AnalyticsTrafficMode;
+  /**
+   * Стабильный ID для безопасного повтора (T-181/T-182).
+   * Формат как у орфографического payload.event_id. Старые сборки поле не шлют.
+   */
+  event_id?: string;
   event: E;
   payload: AnalyticsPayloadByEvent[E];
 };
+
+/** `evt_` + 12–60 символов `[A-Za-z0-9_-]`, общая длина 16–64. */
+export function isAnalyticsEventId(value: string): boolean {
+  return value === value.trim() && /^evt_[A-Za-z0-9_-]{12,60}$/.test(value);
+}
 
 const EVENT_NAME_SET = new Set<string>(ANALYTICS_EVENT_NAMES);
 const CATEGORY_SET = new Set<string>(ANALYTICS_FIX_CATEGORIES);
@@ -318,6 +328,8 @@ export function buildAnalyticsEnvelope<E extends AnalyticsEventName>(input: {
   pluginVersion: string;
   clientTime?: string;
   trafficMode?: AnalyticsTrafficMode;
+  /** Стабильный ID повтора; для орфографии может дублировать payload.event_id. */
+  eventId?: string;
 }): { ok: true; envelope: AnalyticsEnvelope<E> } | { ok: false; reason: string } {
   const sessionId = input.sessionId.trim();
   if (sessionId.length < 8 || sessionId.length > 64) {
@@ -337,8 +349,22 @@ export function buildAnalyticsEnvelope<E extends AnalyticsEventName>(input: {
     return { ok: false, reason: "traffic_mode" };
   }
 
+  if (Object.prototype.hasOwnProperty.call(input, "eventId") &&
+      (typeof input.eventId !== "string" || !isAnalyticsEventId(input.eventId))) {
+    return { ok: false, reason: "event_id" };
+  }
+
   const payloadError = validatePayload(input.event, input.payload);
   if (payloadError) return { ok: false, reason: `payload.${payloadError}` };
+
+  const payloadEventId =
+    input.event === "manual_fix_complete" &&
+    Object.prototype.hasOwnProperty.call(input.payload, "event_id")
+      ? (input.payload as { event_id?: string }).event_id
+      : undefined;
+  if (input.eventId && payloadEventId && input.eventId !== payloadEventId) {
+    return { ok: false, reason: "event_id" };
+  }
 
   const envelope = {
     schema_version: ANALYTICS_SCHEMA_VERSION,
@@ -346,6 +372,7 @@ export function buildAnalyticsEnvelope<E extends AnalyticsEventName>(input: {
     session_id: sessionId,
     plugin_version: pluginVersion,
     ...(Object.prototype.hasOwnProperty.call(input, "trafficMode") ? { traffic_mode: input.trafficMode } : {}),
+    ...(input.eventId ? { event_id: input.eventId } : {}),
     event: input.event,
     payload: sanitizePayload(input.event, input.payload),
   } as AnalyticsEnvelope<E>;
@@ -429,6 +456,7 @@ export function serializeAnalyticsEnvelope(envelope: AnalyticsEnvelope): string 
     sessionId: envelope.session_id,
     pluginVersion: envelope.plugin_version,
     ...(Object.prototype.hasOwnProperty.call(envelope, "traffic_mode") ? { trafficMode: envelope.traffic_mode } : {}),
+    ...(Object.prototype.hasOwnProperty.call(envelope, "event_id") ? { eventId: envelope.event_id } : {}),
     clientTime: envelope.client_time,
   });
   if (!built.ok) return null;

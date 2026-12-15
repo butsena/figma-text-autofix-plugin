@@ -82,14 +82,16 @@ function collector({ appendFails = false, lockFails = false, existingSheet = tru
       return sheet;
     }),
   };
-  const waitLock = vi.fn(() => {
-    if (lockFails) throw new Error("lock unavailable");
+  const tryLock = vi.fn((timeoutMs) => {
+    if (typeof timeoutMs !== "number") throw new Error("tryLock requires timeoutMs");
+    if (lockFails) return false;
     if (held) throw new Error("Lock already held");
     held = true;
     trace.push("lock");
+    return true;
   });
   const releaseLock = vi.fn(() => { trace.push("release"); held = false; });
-  const getScriptLock = vi.fn(() => ({ waitLock, releaseLock }));
+  const getScriptLock = vi.fn(() => ({ tryLock, releaseLock }));
   const getActiveSpreadsheet = vi.fn(() => spreadsheet);
   const flush = vi.fn(() => {
     if (!held) throw new Error("Flush must be inside ScriptLock");
@@ -101,6 +103,7 @@ function collector({ appendFails = false, lockFails = false, existingSheet = tru
   });
   const scope = vm.createContext({
     SpreadsheetApp: { getActiveSpreadsheet, flush }, LockService: { getScriptLock },
+    Logger: { log: vi.fn() },
     ContentService: {
       MimeType: { JSON: "application/json" },
       createTextOutput: (text) => ({ text, setMimeType() { return this; } }),
@@ -108,7 +111,7 @@ function collector({ appendFails = false, lockFails = false, existingSheet = tru
   });
   vm.runInContext(source, scope, { timeout: 1000 });
   return {
-    scope, rows, searches, trace, getRange, appendRow, flush, spreadsheet, getActiveSpreadsheet, getScriptLock, waitLock, releaseLock,
+    scope, rows, searches, trace, getRange, appendRow, flush, spreadsheet, getActiveSpreadsheet, getScriptLock, tryLock, releaseLock,
     postRaw: (raw) => JSON.parse(scope.doPost({ postData: { contents: raw } }).text),
     post(body) { return this.postRaw(JSON.stringify(body)); },
   };
@@ -140,7 +143,7 @@ describe("Apps Script collector: совместимость schema v1", () => {
       built.envelope.client_time, 1, built.envelope.session_id, "0.22.0", event,
     ]);
     expect(JSON.parse(c.rows[0][6])).toEqual(built.envelope.payload);
-    expect(c.waitLock).toHaveBeenCalledWith(5000);
+    expect(c.tryLock).toHaveBeenCalledWith(5000);
     expect(c.releaseLock).toHaveBeenCalledTimes(1);
   });
 
@@ -203,7 +206,9 @@ describe("Apps Script collector: совместимость schema v1", () => {
   it("повтор после ошибки ответа/flush не дублирует уже сохранённый ID", () => {
     const c = collector({ flushFailsOnce: true });
     const payload = { action: "applied", kind: "orthography", source: "custom", event_id: "evt_123456789012" };
-    expect(c.post(envelope("manual_fix_complete", payload))).toEqual({ ok: false, error: "server" });
+    expect(c.post(envelope("manual_fix_complete", payload))).toEqual({
+      ok: false, error: "temporary", stage: "append", wait_ms: expect.any(Number),
+    });
     expect(c.rows).toHaveLength(1);
     expect(c.post(envelope("manual_fix_complete", payload))).toEqual({ ok: true, duplicate: true });
     expect(c.rows).toHaveLength(1);
@@ -336,11 +341,7 @@ describe("Apps Script collector: граница приватности и кор
       envelope(event, { ...payloads[event], source: "unknown" })),
     ...["", "evt_" + "a".repeat(11), "evt_" + "a".repeat(61), "PRIVATE_TEXT", "evt_PRIVATE TEXT", "evt_123456789012\n", null, 1, {}].map((event_id) =>
       envelope("manual_fix_complete", { action: "applied", kind: "orthography", source: "custom", event_id })),
-    ...["applied", "skipped"].flatMap((action) => ["confirm", "orthography"].flatMap((kind) =>
-      action === "applied" && kind === "orthography" ? [] :
-        [envelope("manual_fix_complete", { action, kind, event_id: "evt_123456789012" })])),
-    ...ANALYTICS_EVENT_NAMES.filter((event) => event !== "manual_fix_complete").map((event) =>
-      envelope(event, { ...payloads[event], event_id: "evt_123456789012" })),
+    ...["", "evt_short", "evt_PRIVATE TEXT", null, 1].map((event_id) => ({ ...envelope("plugin_open"), event_id })),
     envelope("choice_resolved", { action: "applied" }),
     envelope("plugin_error", { stage: "PRIVATE_TEXT", code: "unknown" }),
     envelope("plugin_error", { stage: "scan", code: "PRIVATE_TEXT" }),
@@ -417,16 +418,20 @@ describe("Apps Script collector: граница приватности и кор
     expect(c.rows[0]).toEqual(["server_time", "client_time", "schema_version", "session_id", "plugin_version", "event", "payload_json", "traffic_mode"]);
   });
 
-  it("ошибка хранилища освобождает блокировку и не раскрывает исключение", () => {
+  it("ошибка хранилища освобождает блокировку и возвращает temporary", () => {
     const c = collector({ appendFails: true });
-    expect(c.post(envelope())).toEqual({ ok: false, error: "server" });
+    expect(c.post(envelope())).toEqual({
+      ok: false, error: "temporary", stage: "append", wait_ms: expect.any(Number),
+    });
     expect(c.releaseLock).toHaveBeenCalledTimes(1);
     expect(c.rows).toHaveLength(0);
   });
 
-  it("ошибка блокировки не начинает запись", () => {
+  it("ошибка блокировки не начинает запись и возвращает temporary", () => {
     const c = collector({ lockFails: true });
-    expect(c.post(envelope())).toEqual({ ok: false, error: "server" });
+    expect(c.post(envelope())).toEqual({
+      ok: false, error: "temporary", stage: "lock_wait", wait_ms: expect.any(Number),
+    });
     expect(c.getActiveSpreadsheet).not.toHaveBeenCalled();
     expect(c.releaseLock).not.toHaveBeenCalled();
   });
@@ -434,7 +439,7 @@ describe("Apps Script collector: граница приватности и кор
   it("health-check показывает реализацию, но не доказывает её публикацию", () => {
     const c = collector();
     expect(JSON.parse(c.scope.doGet().text)).toEqual({
-      ok: true, service: "text-autofix-analytics", schema_version: 1, collector_revision: "T-151-1",
+      ok: true, service: "text-autofix-analytics", schema_version: 1, collector_revision: "T-181-1",
       traffic_modes: ["production", "test"], traffic_mode_storage: "events!H",
       spelling_sources: ["suggested", "custom", "unknown"],
     });
@@ -442,6 +447,99 @@ describe("Apps Script collector: граница приватности и кор
   });
 });
 
+
+
+describe("T-181: устойчивая запись и контракт для повторов", () => {
+  it("envelope event_id на любом событии даёт безопасный повтор без второй строки", () => {
+    const c = collector();
+    const open = { ...envelope("plugin_open"), event_id: "evt_open_retry_0001" };
+    expect(c.post(open)).toEqual({ ok: true });
+    expect(c.post(open)).toEqual({ ok: true, duplicate: true });
+    expect(c.rows).toHaveLength(1);
+    expect(JSON.parse(c.rows[0][6])).toEqual({ has_text_layers: true, event_id: "evt_open_retry_0001" });
+  });
+
+  it("тот же ID с другим содержимым даёт конфликт", () => {
+    const c = collector();
+    const open = { ...envelope("plugin_open"), event_id: "evt_open_conflict01" };
+    expect(c.post(open)).toEqual({ ok: true });
+    expect(c.post({
+      ...open,
+      payload: { has_text_layers: false },
+    })).toEqual({ ok: false, error: "event_id_conflict" });
+    expect(c.rows).toHaveLength(1);
+  });
+
+  it("параллельный пакет с ID сохраняет все разные события и не дублирует повторы", () => {
+    const c = collector();
+    const batch = [
+      { ...envelope("plugin_open"), event_id: "evt_batch_open_0001" },
+      { ...envelope("auto_fix_complete"), event_id: "evt_batch_auto_0001" },
+      { ...envelope("scan_complete"), event_id: "evt_batch_scan_0001" },
+    ];
+    for (const body of batch) expect(c.post(body)).toEqual({ ok: true });
+    for (const body of batch) expect(c.post(body)).toEqual({ ok: true, duplicate: true });
+    expect(c.rows).toHaveLength(3);
+    expect(c.rows.map((row) => row[5])).toEqual([
+      "plugin_open", "auto_fix_complete", "scan_complete",
+    ]);
+  });
+
+  it("потеря ответа после записи подтверждается повтором той же строки", () => {
+    const c = collector({ flushFailsOnce: true });
+    const body = { ...envelope("plugin_open"), event_id: "evt_lost_response01" };
+    // Первая попытка: append прошёл, flush упал → temporary, но строка уже в mock rows.
+    expect(c.post(body)).toEqual({
+      ok: false, error: "temporary", stage: "append", wait_ms: expect.any(Number),
+    });
+    expect(c.rows).toHaveLength(1);
+    expect(c.post(body)).toEqual({ ok: true, duplicate: true });
+    expect(c.rows).toHaveLength(1);
+  });
+
+  it("старый формат без event_id по-прежнему принимается", () => {
+    const c = collector();
+    expect(c.post(envelope("plugin_open"))).toEqual({ ok: true });
+    expect(c.post(envelope("plugin_open"))).toEqual({ ok: true });
+    expect(c.rows).toHaveLength(2);
+  });
+
+  it("невалидное событие остаётся постоянной ошибкой 400", () => {
+    const c = collector();
+    expect(c.postRaw(JSON.stringify({ ...envelope(), payload: {} }))).toEqual({
+      ok: false, error: "payload.has_text_layers",
+    });
+    expect(c.rows).toHaveLength(0);
+    expect(c.getScriptLock).not.toHaveBeenCalled();
+  });
+
+  it("орфографический payload.event_id совместим с envelope.event_id", () => {
+    const c = collector();
+    const payload = {
+      action: "applied", kind: "orthography", source: "suggested", event_id: "evt_spell_compat001",
+    };
+    const body = { ...envelope("manual_fix_complete", payload), event_id: "evt_spell_compat001" };
+    expect(c.post(body)).toEqual({ ok: true });
+    expect(c.post(body)).toEqual({ ok: true, duplicate: true });
+    expect(c.post({
+      ...envelope("manual_fix_complete", payload), event_id: "evt_spell_other_0001",
+    })).toEqual({ ok: false, error: "event_id" });
+  });
+
+  it("технический лог при temporary не содержит тело и текст", () => {
+    const c = collector({ lockFails: true });
+    const body = {
+      ...envelope("plugin_open"),
+      event_id: "evt_log_safe_000001",
+      before: "PRIVATE_TEXT",
+    };
+    expect(c.post(body).error).toBe("temporary");
+    const logged = JSON.stringify(c.scope.Logger.log.mock.calls);
+    expect(logged).toContain("lock_wait");
+    expect(logged).not.toContain("PRIVATE_TEXT");
+    expect(logged).not.toContain("has_text_layers");
+  });
+});
 
 describe("T-144: error outcome roundtrip", () => {
   const modern = [

@@ -24,7 +24,7 @@ var MAX_BODY_CHARS = 4000;
 var MAX_SESSION_LEN = 64;
 var MAX_VERSION_LEN = 32;
 // Номер реализации приёмника; это не номер версии плагина или deployment в Apps Script.
-var COLLECTOR_REVISION = "T-151-1";
+var COLLECTOR_REVISION = "T-181-1";
 
 // Держать в соответствии с src/analytics/schema.ts. Новые поля — только по явному контракту.
 var FIX_CATEGORIES = [
@@ -86,8 +86,12 @@ function doPost(e) {
       return jsonResponse_(400, { ok: false, error: validated.error });
     }
     var result = appendEvent_(validated.envelope);
-    return jsonResponse_(result.ok ? 200 : 409, result);
+    if (result.ok) return jsonResponse_(200, result);
+    if (result.error === "event_id_conflict") return jsonResponse_(409, result);
+    if (result.error === "temporary") return jsonResponse_(503, result);
+    return jsonResponse_(500, { ok: false, error: "server" });
   } catch (err) {
+    logCollectorFailure_("server", 0, null, "server");
     return jsonResponse_(500, { ok: false, error: "server" });
   }
 }
@@ -110,6 +114,31 @@ function onceSetup() {
   if (sheet.getLastRow() === 0) {
     sheet.appendRow(EVENT_HEADERS);
     sheet.setFrozenRows(1);
+  }
+}
+
+
+/** Стабильный ID для безопасного повтора: evt_ + 12–60 [A-Za-z0-9_-]. */
+function isValidEventId_(value) {
+  return typeof value === "string" && value === value.trim() &&
+    /^evt_[A-Za-z0-9_-]{12,60}$/.test(value);
+}
+
+/**
+ * Технический лог без тела запроса, текста макета и персональных данных.
+ * Только этап, время ожидания, имя события и код ошибки.
+ */
+function logCollectorFailure_(stage, waitMs, eventName, errorCode) {
+  try {
+    Logger.log(JSON.stringify({
+      collector_revision: COLLECTOR_REVISION,
+      stage: stage,
+      wait_ms: Number.isSafeInteger(waitMs) ? waitMs : 0,
+      event: typeof eventName === "string" ? eventName : null,
+      error: errorCode,
+    }));
+  } catch (err) {
+    // Логирование не должно ронять приём.
   }
 }
 
@@ -142,8 +171,26 @@ function validateEnvelope_(body) {
   }
   if (!isRecord_(body.payload)) return { ok: false, error: "payload" };
 
+  var envelopeEventId = undefined;
+  if (Object.prototype.hasOwnProperty.call(body, "event_id")) {
+    if (!isValidEventId_(body.event_id)) return { ok: false, error: "event_id" };
+    envelopeEventId = body.event_id;
+  }
+
   var payloadError = validatePayload_(body.event, body.payload);
   if (payloadError) return { ok: false, error: payloadError };
+
+  if (envelopeEventId && Object.prototype.hasOwnProperty.call(body.payload, "event_id") &&
+      body.payload.event_id !== envelopeEventId) {
+    return { ok: false, error: "event_id" };
+  }
+
+  var payload = sanitizePayload_(body.event, body.payload);
+  var resolvedId = envelopeEventId ||
+    (Object.prototype.hasOwnProperty.call(payload, "event_id") ? payload.event_id : undefined);
+  if (resolvedId) {
+    payload = Object.assign({}, payload, { event_id: resolvedId });
+  }
 
   return {
     ok: true,
@@ -153,9 +200,10 @@ function validateEnvelope_(body) {
       session_id: body.session_id,
       plugin_version: body.plugin_version,
       ...(Object.prototype.hasOwnProperty.call(body, "traffic_mode") ? { traffic_mode: body.traffic_mode } : {}),
+      ...(envelopeEventId ? { event_id: envelopeEventId } : {}),
       event: body.event,
       // Не сохраняем исходный объект: лишние поля отбрасываются и нигде не логируются.
-      payload: sanitizePayload_(body.event, body.payload),
+      payload: payload,
     },
   };
 }
@@ -175,10 +223,9 @@ function validatePayload_(event, payload) {
        typeof payload.source !== "string" || SPELLING_SOURCES.indexOf(payload.source) === -1)) {
     return "payload.source";
   }
-  if (Object.prototype.hasOwnProperty.call(payload, "event_id") &&
-      (event !== "manual_fix_complete" || payload.action !== "applied" || payload.kind !== "orthography" ||
-       typeof payload.event_id !== "string" || payload.event_id !== payload.event_id.trim() ||
-       !/^evt_[A-Za-z0-9_-]{12,60}$/.test(payload.event_id))) {
+  // event_id допускается у любого события (T-181): envelope или уже сохранённый payload.
+  // Неверный формат отклоняет запись; смысл полей события не меняется.
+  if (Object.prototype.hasOwnProperty.call(payload, "event_id") && !isValidEventId_(payload.event_id)) {
     return "payload.event_id";
   }
   switch (event) {
@@ -242,41 +289,51 @@ function validatePayload_(event, payload) {
 
 /** Белые списки полей, включая пустой payload у spellcheck_requested. */
 function sanitizePayload_(event, payload) {
+  var out;
   switch (event) {
     case "plugin_open":
-      return { has_text_layers: payload.has_text_layers };
+      out = { has_text_layers: payload.has_text_layers };
+      break;
     case "scan_complete":
-      return {
+      out = {
         checked_layers: payload.checked_layers, found_fixes: payload.found_fixes,
         confirm_fixes: payload.confirm_fixes, choice_fixes: payload.choice_fixes,
         duration_ms: payload.duration_ms,
       };
+      break;
     case "auto_fix_complete":
       var categories = {};
       Object.keys(payload.categories).forEach(function (key) {
         if (payload.categories[key] > 0) categories[key] = payload.categories[key];
       });
-      return {
+      out = {
         found: payload.found, applied: payload.applied, not_applied: payload.not_applied,
         duration_ms: payload.duration_ms, categories: categories,
       };
+      break;
     case "manual_fix_complete":
-      var manual = { action: payload.action, kind: payload.kind };
+      out = { action: payload.action, kind: payload.kind };
       // Не дописываем unknown историческим/старым клиентским событиям.
-      if (Object.prototype.hasOwnProperty.call(payload, "source")) manual.source = payload.source;
-      if (Object.prototype.hasOwnProperty.call(payload, "event_id")) manual.event_id = payload.event_id;
-      return manual;
+      if (Object.prototype.hasOwnProperty.call(payload, "source")) out.source = payload.source;
+      break;
     case "choice_resolved":
-      return { action: payload.action };
+      out = { action: payload.action };
+      break;
     case "spellcheck_requested":
-      return {};
+      out = {};
+      break;
     case "plugin_error":
-      var problem = { stage: payload.stage, code: payload.code };
-      if (payload.outcome !== undefined) problem.outcome = payload.outcome;
-      if (payload.resource !== undefined) problem.resource = payload.resource;
-      if (payload.recovery !== undefined) problem.recovery = payload.recovery;
-      return problem;
+      out = { stage: payload.stage, code: payload.code };
+      if (payload.outcome !== undefined) out.outcome = payload.outcome;
+      if (payload.resource !== undefined) out.resource = payload.resource;
+      if (payload.recovery !== undefined) out.recovery = payload.recovery;
+      break;
+    default:
+      return {};
   }
+  // T-181: стабильный ID хранится в payload_json у любого события.
+  if (Object.prototype.hasOwnProperty.call(payload, "event_id")) out.event_id = payload.event_id;
+  return out;
 }
 
 /** Дополнительная защита ячеек, даже если разрешённые строки впоследствии расширят. */
@@ -321,12 +378,26 @@ function findEventReplay_(sheet, envelope) {
 }
 
 function appendEvent_(envelope) {
-  // Включая прямой вызов из smokeAppend: до получения блокировки и любой записи.
+  // Включая прямой вызов из smokeAppend: валидация до блокировки, запись под короткой блокировкой.
   var validated = validateEnvelope_(envelope);
   if (!validated.ok) throw new Error("Invalid analytics envelope");
   envelope = validated.envelope;
   var lock = LockService.getScriptLock();
-  lock.waitLock(5000);
+  var waitStarted = Date.now();
+  var gotLock = false;
+  try {
+    // tryLock ждёт до timeoutMs и возвращает false вместо исключения при занятости.
+    gotLock = lock.tryLock(5000);
+  } catch (err) {
+    var waitFailMs = Date.now() - waitStarted;
+    logCollectorFailure_("lock_wait", waitFailMs, envelope.event, "temporary");
+    return { ok: false, error: "temporary", stage: "lock_wait", wait_ms: waitFailMs };
+  }
+  var waitMs = Date.now() - waitStarted;
+  if (!gotLock) {
+    logCollectorFailure_("lock_wait", waitMs, envelope.event, "temporary");
+    return { ok: false, error: "temporary", stage: "lock_wait", wait_ms: waitMs };
+  }
   try {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var sheet = ss.getSheetByName("events");
@@ -335,21 +406,29 @@ function appendEvent_(envelope) {
       sheet = ss.getSheetByName("events");
     }
     var header = sheet.getRange(1, 1, 1, 8).getValues()[0];
-    if (JSON.stringify(header) !== JSON.stringify(EVENT_HEADERS)) throw new Error("Traffic mode storage not migrated");
+    if (JSON.stringify(header) !== JSON.stringify(EVENT_HEADERS)) {
+      logCollectorFailure_("header", waitMs, envelope.event, "server");
+      return { ok: false, error: "server" };
+    }
     var replay = findEventReplay_(sheet, envelope);
     if (replay) return replay;
-    sheet.appendRow([
-      new Date().toISOString(),
-      safeSheetString_(envelope.client_time),
-      envelope.schema_version,
-      safeSheetString_(envelope.session_id),
-      safeSheetString_(envelope.plugin_version),
-      safeSheetString_(envelope.event),
-      safeSheetString_(JSON.stringify(envelope.payload)),
-      normalizedTrafficMode_(envelope.traffic_mode),
-    ]);
-    // Commit до releaseLock: следующий запрос должен видеть только что записанный ID.
-    SpreadsheetApp.flush();
+    try {
+      sheet.appendRow([
+        new Date().toISOString(),
+        safeSheetString_(envelope.client_time),
+        envelope.schema_version,
+        safeSheetString_(envelope.session_id),
+        safeSheetString_(envelope.plugin_version),
+        safeSheetString_(envelope.event),
+        safeSheetString_(JSON.stringify(envelope.payload)),
+        normalizedTrafficMode_(envelope.traffic_mode),
+      ]);
+      // Commit до releaseLock: следующий запрос должен видеть только что записанный ID.
+      SpreadsheetApp.flush();
+    } catch (err) {
+      logCollectorFailure_("append", waitMs, envelope.event, "temporary");
+      return { ok: false, error: "temporary", stage: "append", wait_ms: waitMs };
+    }
     return { ok: true };
   } finally {
     lock.releaseLock();
