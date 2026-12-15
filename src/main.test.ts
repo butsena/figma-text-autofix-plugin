@@ -14,6 +14,7 @@ vi.mock("./figma/apply-manual-fix", () => ({
 vi.mock("./figma/focus-layer", () => ({ focusLayerById: vi.fn() }));
 vi.mock("./analytics/track", () => ({
   beginAnalyticsSession: vi.fn(() => "sess_test12345678"),
+  resumeAnalyticsDelivery: vi.fn(),
 }));
 vi.mock("./analytics/pipeline-events", () => ({
   trackPluginOpen: vi.fn(),

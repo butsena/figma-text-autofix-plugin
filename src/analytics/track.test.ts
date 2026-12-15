@@ -1,8 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  getAnalyticsDeliveryQueueSnapshotForTests,
+} from "./delivery-queue";
+import {
   beginAnalyticsSession,
   getAnalyticsSessionId,
   resetAnalyticsSessionForTests,
+  resumeAnalyticsDelivery,
   trackAnalytics,
 } from "./track";
 
@@ -33,7 +37,7 @@ describe("trackAnalytics", () => {
     expect(getAnalyticsSessionId()).toBe(b);
   });
 
-  it("шлёт POST и не пробрасывает ошибку fetch", async () => {
+  it("шлёт POST с event_id и не пробрасывает ошибку fetch", async () => {
     const calls: unknown[] = [];
     const fetchImpl = vi.fn(async (url: string, init: { body: string }) => {
       calls.push({ url, body: JSON.parse(init.body) });
@@ -45,8 +49,7 @@ describe("trackAnalytics", () => {
       trackAnalytics("plugin_open", { has_text_layers: false }, { fetchImpl }),
     ).not.toThrow();
 
-    await new Promise((r) => setTimeout(r, 20));
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1));
     expect(calls[0]).toMatchObject({
       url: "https://script.google.com/macros/s/fake/exec",
       body: {
@@ -57,10 +60,16 @@ describe("trackAnalytics", () => {
       },
     });
     const body = (calls[0] as { body: Record<string, unknown> }).body;
+    expect(typeof body.event_id).toBe("string");
+    expect(String(body.event_id)).toMatch(/^evt_[A-Za-z0-9_-]{12,60}$/);
     expect(JSON.stringify(body)).not.toMatch(/network down|stack|nodeName/);
+    await vi.waitFor(() =>
+      expect(getAnalyticsDeliveryQueueSnapshotForTests().items.length).toBe(1),
+    );
+    expect(getAnalyticsDeliveryQueueSnapshotForTests().items[0].event_id).toBe(body.event_id);
   });
 
-  it("таймаут не отклоняет вызывающий код", async () => {
+  it("таймаут не отклоняет вызывающий код и ставит повтор", async () => {
     const fetchImpl = vi.fn(
       () =>
         new Promise<{ ok: boolean; status: number }>((resolve) => {
@@ -75,8 +84,66 @@ describe("trackAnalytics", () => {
       choice_fixes: 0,
       duration_ms: 10,
     }, { fetchImpl });
-    await new Promise((r) => setTimeout(r, 80));
-    expect(fetchImpl).toHaveBeenCalled();
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalled());
+    await vi.waitFor(() =>
+      expect(getAnalyticsDeliveryQueueSnapshotForTests().items.length).toBe(1),
+    );
+  });
+
+  it("temporary ответ сохраняет исходное тело для повтора", async () => {
+    const fetchImpl = vi.fn(async (_url: string, init: { body: string }) => ({
+      ok: false,
+      status: 503,
+      bodyText: '{"ok":false,"error":"temporary","stage":"lock_wait","wait_ms":5}',
+    }));
+    beginAnalyticsSession();
+    trackAnalytics("plugin_open", { has_text_layers: true }, { fetchImpl });
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() =>
+      expect(getAnalyticsDeliveryQueueSnapshotForTests().items.length).toBe(1),
+    );
+    const queued = getAnalyticsDeliveryQueueSnapshotForTests().items[0];
+    const firstBody = fetchImpl.mock.calls[0][1].body;
+    expect(queued.body).toBe(firstBody);
+    expect(JSON.parse(queued.body).client_time).toBe(JSON.parse(firstBody).client_time);
+    expect(JSON.parse(queued.body).session_id).toBe(JSON.parse(firstBody).session_id);
+    expect(JSON.parse(queued.body).traffic_mode).toBe("test");
+  });
+
+  it("постоянный отказ не ставит в очередь", async () => {
+    const fetchImpl = vi.fn(async () => ({
+      ok: false,
+      status: 400,
+      bodyText: '{"ok":false,"error":"payload.has_text_layers"}',
+    }));
+    beginAnalyticsSession();
+    trackAnalytics("plugin_open", { has_text_layers: true }, { fetchImpl });
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(getAnalyticsDeliveryQueueSnapshotForTests().items).toHaveLength(0);
+    expect(getAnalyticsDeliveryQueueSnapshotForTests().permanent_rejects).toBe(1);
+  });
+
+  it("resume не блокирует и поднимает очередь", async () => {
+    const fetchImpl = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      bodyText: '{"ok":true,"duplicate":true}',
+    }));
+    beginAnalyticsSession();
+    trackAnalytics("plugin_open", { has_text_layers: true }, {
+      fetchImpl: async () => {
+        throw new Error("offline");
+      },
+    });
+    await vi.waitFor(() =>
+      expect(getAnalyticsDeliveryQueueSnapshotForTests().items.length).toBe(1),
+    );
+    resumeAnalyticsDelivery({ fetchImpl });
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalled());
+    await vi.waitFor(() =>
+      expect(getAnalyticsDeliveryQueueSnapshotForTests().items.length).toBe(0),
+    );
   });
 });
 

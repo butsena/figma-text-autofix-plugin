@@ -1,5 +1,5 @@
 import uiHtml from "./ui/ui.figma.html?raw";
-import { beginAnalyticsSession } from "./analytics/track";
+import { beginAnalyticsSession, resumeAnalyticsDelivery } from "./analytics/track";
 import { trackPluginError, trackPluginOpen } from "./analytics/pipeline-events";
 import { collectTextNodesFromSelection } from "./figma/collect-text-nodes";
 import { runAutofixPipeline } from "./figma/autofix-pipeline";
@@ -12,6 +12,7 @@ import {
 import { NO_TEXT_IN_SELECTION_NOTICE, type UiToPluginMessage } from "./shared/messages";
 
 beginAnalyticsSession();
+resumeAnalyticsDelivery();
 
 /** Пауза, чтобы красный тост успели прочитать: closePlugin сразу гасит notify. */
 const EMPTY_SELECTION_TOAST_MS = 2500;
