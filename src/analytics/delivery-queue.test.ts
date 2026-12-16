@@ -126,4 +126,61 @@ describe("analytics delivery queue", () => {
     expect(snap.items[0].body).toBe(prodBody);
     expect(snap.items[0].enqueued_at).toBe(now);
   });
+
+  it("три параллельных enqueue сохраняют все ID при clientStorage с копией", async () => {
+    let saved: unknown;
+    vi.stubGlobal("figma", {
+      clientStorage: {
+        getAsync: async () => structuredClone(saved),
+        setAsync: async (_key: string, value: unknown) => {
+          saved = structuredClone(value);
+        },
+      },
+    });
+    try {
+      await Promise.all(
+        ["evt_open_00000001", "evt_auto_00000001", "evt_scan_00000001"].map((id) =>
+          enqueueAnalyticsDelivery(id, JSON.stringify({ event_id: id })),
+        ),
+      );
+      const ids = ((saved as { items: { event_id: string }[] })?.items ?? []).map((x) => x.event_id).sort();
+      expect(ids).toEqual(["evt_auto_00000001", "evt_open_00000001", "evt_scan_00000001"]);
+    } finally {
+      vi.unstubAllGlobals();
+      resetAnalyticsDeliveryQueueForTests();
+    }
+  });
+
+  it("enqueue во время flush не затирается исходом сетевой попытки", async () => {
+    const now = Date.now();
+    await enqueueAnalyticsDelivery("evt_flush_00000001", '{"event_id":"evt_flush_00000001"}', now);
+
+    let releasePost!: () => void;
+    const postGate = new Promise<void>((resolve) => {
+      releasePost = resolve;
+    });
+    const post = vi.fn(async () => {
+      await postGate;
+      return { status: 200, bodyText: '{"ok":true}' };
+    });
+
+    const flushPromise = flushAnalyticsDeliveryQueue({
+      endpointUrl: "https://example.test/exec",
+      timeoutMs: 5_000,
+      post,
+      now,
+    });
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+
+    await enqueueAnalyticsDelivery("evt_during_000001", '{"event_id":"evt_during_000001"}', now);
+    expect(
+      getAnalyticsDeliveryQueueSnapshotForTests().items.map((item) => item.event_id).sort(),
+    ).toEqual(["evt_during_000001", "evt_flush_00000001"]);
+
+    releasePost();
+    await flushPromise;
+
+    const left = getAnalyticsDeliveryQueueSnapshotForTests().items.map((item) => item.event_id);
+    expect(left).toEqual(["evt_during_000001"]);
+  });
 });

@@ -1,6 +1,9 @@
 /**
  * Очередь повторной доставки аналитики (T-182).
  * Не хранит тексты макетов — только уже сериализованный безопасный envelope.
+ *
+ * Короткие RMW по состоянию сериализованы (withQueueLock). Сетевой POST
+ * выполняется вне блокировки; исход применяется к свежему состоянию по event_id.
  */
 
 export const ANALYTICS_DELIVERY_QUEUE_KEY = "text-autofix:analytics-delivery-queue-v1";
@@ -38,12 +41,24 @@ type StorageLike = {
 let memoryQueue: AnalyticsDeliveryQueueState = { items: [], permanent_rejects: 0 };
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let flushing = false;
+/** Цепочка сериализации коротких RMW по очереди. */
+let queueGate: Promise<void> = Promise.resolve();
+
+function withQueueLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = queueGate.then(fn, fn);
+  queueGate = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
 
 export function resetAnalyticsDeliveryQueueForTests(): void {
   memoryQueue = { items: [], permanent_rejects: 0 };
   if (flushTimer) clearTimeout(flushTimer);
   flushTimer = null;
   flushing = false;
+  queueGate = Promise.resolve();
 }
 
 export function getAnalyticsDeliveryQueueSnapshotForTests(): AnalyticsDeliveryQueueState {
@@ -119,43 +134,60 @@ function getClientStorage(): StorageLike | null {
   }
 }
 
-async function persistQueue(state: AnalyticsDeliveryQueueState): Promise<void> {
-  memoryQueue = state;
+async function persistQueueUnlocked(state: AnalyticsDeliveryQueueState): Promise<void> {
+  memoryQueue = {
+    items: state.items.map((item) => ({ ...item })),
+    permanent_rejects: state.permanent_rejects,
+  };
   const storage = getClientStorage();
   if (!storage) return;
   try {
-    await storage.setAsync(ANALYTICS_DELIVERY_QUEUE_KEY, state);
+    await storage.setAsync(ANALYTICS_DELIVERY_QUEUE_KEY, memoryQueue);
   } catch {
     // Очередь не должна ронять плагин.
   }
 }
 
-export async function loadAnalyticsDeliveryQueue(): Promise<AnalyticsDeliveryQueueState> {
+/** Чтение под withQueueLock: storage + memory без гонок RMW. */
+async function readQueueUnlocked(now = Date.now()): Promise<AnalyticsDeliveryQueueState> {
   const storage = getClientStorage();
   if (!storage) {
-    memoryQueue = pruneDeliveryQueue(memoryQueue, Date.now());
-    return memoryQueue;
+    return pruneDeliveryQueue(
+      {
+        items: memoryQueue.items.map((item) => ({ ...item })),
+        permanent_rejects: memoryQueue.permanent_rejects,
+      },
+      now,
+    );
   }
   try {
     const raw = await storage.getAsync(ANALYTICS_DELIVERY_QUEUE_KEY);
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-      memoryQueue = { items: [], permanent_rejects: 0 };
-      return memoryQueue;
+      return { items: [], permanent_rejects: 0 };
     }
     const record = raw as Record<string, unknown>;
     const items = Array.isArray(record.items)
-      ? record.items.filter(isDeliveryItem)
+      ? record.items.filter(isDeliveryItem).map((item) => ({ ...item }))
       : [];
     const permanent_rejects =
       typeof record.permanent_rejects === "number" && Number.isFinite(record.permanent_rejects)
         ? Math.max(0, Math.floor(record.permanent_rejects))
         : 0;
-    memoryQueue = pruneDeliveryQueue({ items, permanent_rejects }, Date.now());
-    return memoryQueue;
+    return pruneDeliveryQueue({ items, permanent_rejects }, now);
   } catch {
-    memoryQueue = { items: [], permanent_rejects: 0 };
-    return memoryQueue;
+    return { items: [], permanent_rejects: 0 };
   }
+}
+
+export async function loadAnalyticsDeliveryQueue(): Promise<AnalyticsDeliveryQueueState> {
+  return withQueueLock(async () => {
+    const state = await readQueueUnlocked();
+    memoryQueue = {
+      items: state.items.map((item) => ({ ...item })),
+      permanent_rejects: state.permanent_rejects,
+    };
+    return getAnalyticsDeliveryQueueSnapshotForTests();
+  });
 }
 
 function isDeliveryItem(value: unknown): value is AnalyticsDeliveryItem {
@@ -175,24 +207,28 @@ export async function enqueueAnalyticsDelivery(
   body: string,
   now = Date.now(),
 ): Promise<void> {
-  const state = pruneDeliveryQueue(await loadAnalyticsDeliveryQueue(), now);
-  const existing = state.items.findIndex((item) => item.event_id === eventId);
-  const item: AnalyticsDeliveryItem = {
-    event_id: eventId,
-    body,
-    enqueued_at: existing >= 0 ? state.items[existing].enqueued_at : now,
-    attempts: existing >= 0 ? state.items[existing].attempts : 0,
-    next_attempt_at: now,
-  };
-  if (existing >= 0) state.items[existing] = item;
-  else state.items.push(item);
-  await persistQueue(pruneDeliveryQueue(state, now));
+  await withQueueLock(async () => {
+    const state = await readQueueUnlocked(now);
+    const existing = state.items.findIndex((item) => item.event_id === eventId);
+    const item: AnalyticsDeliveryItem = {
+      event_id: eventId,
+      body,
+      enqueued_at: existing >= 0 ? state.items[existing].enqueued_at : now,
+      attempts: existing >= 0 ? state.items[existing].attempts : 0,
+      next_attempt_at: now,
+    };
+    if (existing >= 0) state.items[existing] = item;
+    else state.items.push(item);
+    await persistQueueUnlocked(pruneDeliveryQueue(state, now));
+  });
 }
 
 export async function notePermanentAnalyticsReject(): Promise<void> {
-  const state = await loadAnalyticsDeliveryQueue();
-  state.permanent_rejects += 1;
-  await persistQueue(state);
+  await withQueueLock(async () => {
+    const state = await readQueueUnlocked();
+    state.permanent_rejects += 1;
+    await persistQueueUnlocked(state);
+  });
 }
 
 export type DeliveryPoster = (
@@ -200,6 +236,58 @@ export type DeliveryPoster = (
   body: string,
   timeoutMs: number,
 ) => Promise<{ status: number; bodyText?: string }>;
+
+function retryDelayMs(outcome: AnalyticsDeliveryOutcome, attempts: number): number {
+  const backoff = backoffMsForAttempt(attempts);
+  if (outcome.kind === "temporary" && typeof outcome.wait_ms === "number" && outcome.wait_ms > 0) {
+    return Math.max(backoff, Math.min(30_000, outcome.wait_ms));
+  }
+  return backoff;
+}
+
+async function applyFlushOutcome(
+  eventId: string,
+  outcome: AnalyticsDeliveryOutcome,
+  now: number,
+): Promise<void> {
+  await withQueueLock(async () => {
+    const state = await readQueueUnlocked(now);
+    const index = state.items.findIndex((row) => row.event_id === eventId);
+    if (index < 0) {
+      if (outcome.kind === "permanent") {
+        state.permanent_rejects += 1;
+        await persistQueueUnlocked(state);
+      }
+      return;
+    }
+    const item = state.items[index];
+
+    if (outcome.kind === "success" || outcome.kind === "duplicate") {
+      state.items = state.items.filter((row) => row.event_id !== eventId);
+      await persistQueueUnlocked(pruneDeliveryQueue(state, now));
+      return;
+    }
+    if (outcome.kind === "permanent") {
+      state.items = state.items.filter((row) => row.event_id !== eventId);
+      state.permanent_rejects += 1;
+      await persistQueueUnlocked(pruneDeliveryQueue(state, now));
+      return;
+    }
+
+    const attempts = item.attempts + 1;
+    if (attempts >= ANALYTICS_DELIVERY_MAX_ATTEMPTS) {
+      state.items = state.items.filter((row) => row.event_id !== eventId);
+      await persistQueueUnlocked(pruneDeliveryQueue(state, now));
+      return;
+    }
+    state.items[index] = {
+      ...item,
+      attempts,
+      next_attempt_at: now + retryDelayMs(outcome, attempts),
+    };
+    await persistQueueUnlocked(pruneDeliveryQueue(state, now));
+  });
+}
 
 export async function flushAnalyticsDeliveryQueue(deps: {
   endpointUrl: string;
@@ -211,8 +299,17 @@ export async function flushAnalyticsDeliveryQueue(deps: {
   flushing = true;
   try {
     const now = deps.now ?? Date.now();
-    let state = pruneDeliveryQueue(await loadAnalyticsDeliveryQueue(), now);
-    const due = state.items.filter((item) => item.next_attempt_at <= now);
+    const due = await withQueueLock(async () => {
+      const state = await readQueueUnlocked(now);
+      memoryQueue = {
+        items: state.items.map((item) => ({ ...item })),
+        permanent_rejects: state.permanent_rejects,
+      };
+      return state.items
+        .filter((item) => item.next_attempt_at <= now)
+        .map((item) => ({ event_id: item.event_id, body: item.body }));
+    });
+
     for (const item of due) {
       let outcome: AnalyticsDeliveryOutcome;
       try {
@@ -221,35 +318,20 @@ export async function flushAnalyticsDeliveryQueue(deps: {
       } catch {
         outcome = { kind: "network" };
       }
-
-      if (outcome.kind === "success" || outcome.kind === "duplicate") {
-        state.items = state.items.filter((row) => row.event_id !== item.event_id);
-        continue;
-      }
-      if (outcome.kind === "permanent") {
-        state.items = state.items.filter((row) => row.event_id !== item.event_id);
-        state.permanent_rejects += 1;
-        continue;
-      }
-
-      const attempts = item.attempts + 1;
-      if (attempts >= ANALYTICS_DELIVERY_MAX_ATTEMPTS) {
-        state.items = state.items.filter((row) => row.event_id !== item.event_id);
-        continue;
-      }
-      const next = {
-        ...item,
-        attempts,
-        next_attempt_at: now + backoffMsForAttempt(attempts),
-      };
-      state.items = state.items.map((row) => (row.event_id === item.event_id ? next : row));
+      await applyFlushOutcome(item.event_id, outcome, deps.now ?? Date.now());
     }
-    state = pruneDeliveryQueue(state, now);
-    await persistQueue(state);
-    const nextAt = state.items.reduce(
-      (min, item) => Math.min(min, item.next_attempt_at),
-      Number.POSITIVE_INFINITY,
-    );
+
+    const nextAt = await withQueueLock(async () => {
+      const state = await readQueueUnlocked(deps.now ?? Date.now());
+      memoryQueue = {
+        items: state.items.map((item) => ({ ...item })),
+        permanent_rejects: state.permanent_rejects,
+      };
+      return state.items.reduce(
+        (min, item) => Math.min(min, item.next_attempt_at),
+        Number.POSITIVE_INFINITY,
+      );
+    });
     if (Number.isFinite(nextAt)) {
       armAnalyticsDeliveryFlush(() => {
         void flushAnalyticsDeliveryQueue(deps);
